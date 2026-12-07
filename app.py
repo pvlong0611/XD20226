@@ -1,14 +1,16 @@
 from collections import Counter
+import math
 import numpy as np
 import pandas as pd
 import streamlit as st
 
 st.set_page_config(
-    page_title="Xóc Đĩa Pro - Giao Diện Tinh Gọn", layout="centered"
+    page_title="Xóc Đĩa Pro - Dự Đoán (Từ Ván 7)", layout="centered"
 )
 
 # --- CSS TÙY CHỈNH GIAO DIỆN TO RÕ CHO DI ĐỘNG ---
-st.markdown("""
+st.markdown(
+    """
     <style>
     div.stButton > button {
         height: 55px;
@@ -41,27 +43,55 @@ st.markdown("""
         color: #0f172a !important;
     }
     [data-testid="stMetricDelta"] {
-        font-size: 20px !important;
+        font-size: 18px !important;
         font-weight: 700 !important;
     }
     </style>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
-# Khởi tạo session state lưu lịch sử
 if "history" not in st.session_state:
   st.session_state.history = []
 
-st.title("🎲 Xóc Đĩa Pro - Giao Diện Vị To Rõ & Cầu Tinh Gọn")
+st.title("🎲 Xóc Đĩa Pro - Dự Đoán (0, 1, 2, 3, 4)")
 
 
-# --- PHẦN 1: CÀI ĐẶT THÔNG SỐ VỐN & CHIẾN THUẬT ---
-st.sidebar.header("⚙️ Cài Đặt Vốn & Cược")
+# --- QUY ĐỔI & TỶ LỆ ĂN CHO VỊ ---
+def get_cl_short(val):
+  return "C" if val in [0, 2, 4] else "L"
+
+
+def get_tx2_short(val):
+  if val in [0, 1]:
+    return "X"
+  elif val in [3, 4]:
+    return "T"
+  return "2"
+
+
+label_map = {0: "4T", 1: "1Đ3T", 2: "2Đ2T", 3: "3Đ1T", 4: "4Đ"}
+
+# Hệ số ăn thuần theo từng vị (0, 1, 2, 3, 4)
+NET_ODDS_VI = {
+    "0": 15.0,
+    "1": 3.80,
+    "2": 2.60,
+    "3": 3.80,
+    "4": 15.0,
+}
+
+
+# --- PHẦN 1: SIDEBAR CÀI ĐẶT ---
+st.sidebar.header("⚙️ Cài Đặt Vốn & Chiến Thuật")
 total_capital = st.sidebar.number_input(
     "Tổng Vốn Mang Vào (VNĐ):", min_value=100000, value=5000000, step=100000
 )
 base_bet = st.sidebar.number_input(
     "Mức Cược Tổng Ban Đầu (VNĐ):", min_value=30000, value=60000, step=10000
 )
+
+st.sidebar.markdown("🎯 **Nhóm cửa dự đoán:** `0, 1, 2, 3, 4`")
 
 betting_strategy = st.sidebar.selectbox(
     "Chiến thuật dòng tiền:",
@@ -81,15 +111,16 @@ st.sidebar.markdown("---")
 st.sidebar.markdown(f"🛑 **Cắt Lỗ:** -{stop_loss_amount:,.0f}")
 st.sidebar.markdown(f"🎯 **Chốt Lãi:** +{take_profit_amount:,.0f}")
 
+if st.sidebar.button("🗑 Reset Lịch Sử"):
+  st.session_state.history = []
+  st.rerun()
 
-# --- BÀN PHÍM NHẬP LIỆU TO (0, 1, 2, 3, 4) ---
+history = st.session_state.history
+
+
+# --- PHẦN 2: BÀN PHÍM NHẬP LIỆU ---
 st.markdown("### ⌨️ Nhập Kết Quả Ván Chơi")
 cols_btn = st.columns(6)
-
-label_map = {0: "4T", 1: "1Đ3T", 2: "2Đ2T", 3: "3Đ1T", 4: "4Đ"}
-
-net_odds_vi = {0: 15.0, 1: 3.8, 2: 2.6, 3: 3.8, 4: 15.0}
-total_odds_return_vi = {0: 16.0, 1: 4.8, 2: 3.6, 3: 4.8, 4: 16.0}
 
 for val in range(5):
   with cols_btn[val]:
@@ -105,187 +136,281 @@ with cols_btn[5]:
       st.session_state.history.pop()
       st.rerun()
 
-if st.sidebar.button("🗑 Reset Lịch Sử"):
-  st.session_state.history = []
-  st.rerun()
 
-history = st.session_state.history
+# --- PHẦN 3: BỘ PHÂN TÍCH ĐA CẦU CHO VỊ (0, 1, 2, 3, 4) ---
+def _scan_vi_bridges(seq):
+  """Quét các dạng cầu trên chuỗi vị (0, 1, 2, 3, 4) và trả về (tên_cầu, vị_dự_báo, điểm)."""
+  votes = []
+  n = len(seq)
+  if n < 3:
+    return votes
+
+  # 1. Cầu bệt vị & cảnh báo bệt vị già
+  streak_len = 1
+  for idx in range(n - 1, 0, -1):
+    if seq[idx] == seq[idx - 1]:
+      streak_len += 1
+    else:
+      break
+
+  if streak_len >= 2:
+    if streak_len >= 3:
+      votes.append(("Bệt vị già -> Đổi", str((int(seq[-1]) + 1) % 5), 1.0))
+    else:
+      votes.append((f"Bệt vị ({streak_len})", seq[-1], 1.2))
+
+  # 2. Cầu đảo nhịp / luân phiên
+  alt_len = 1
+  for idx in range(n - 1, 0, -1):
+    if seq[idx] != seq[idx - 1]:
+      alt_len += 1
+    else:
+      break
+  if alt_len >= 3:
+    prev_diff = next(
+        (seq[k] for k in range(n - 2, -1, -1) if seq[k] != seq[-1]), None
+    )
+    if prev_diff:
+      votes.append((f"Đảo nhịp ({alt_len})", prev_diff, 1.1))
+
+  # 3. Cầu nhịp 2-1 / 3-1
+  if n >= 6:
+    if seq[-3] != seq[-1] and seq[-2] == seq[-3]:
+      if seq[-4] == seq[-1] and seq[-5] == seq[-1]:
+        votes.append(("Cầu nhịp 2-1", seq[-1], 1.4))
+  if n >= 5 and seq[-3] != seq[-1] and seq[-2] == seq[-1]:
+    votes.append(("Cầu nhịp 2+", seq[-1], 1.15))
+
+  # 4. Bạc nhớ theo độ trễ (lag-1 và lag-2)
+  last_s = seq[-1]
+  lag1_nexts = [seq[i + 1] for i in range(n - 1) if seq[i] == last_s]
+  if lag1_nexts:
+    top_l1, cnt_l1 = Counter(lag1_nexts).most_common(1)[0]
+    if cnt_l1 >= 2 or len(lag1_nexts) == 1:
+      votes.append((f"Bạc nhớ sau {last_s}", top_l1, 1.0 + 0.2 * cnt_l1))
+
+  if n >= 4:
+    lag2_anchor = seq[-2]
+    lag2_nexts = [seq[i + 2] for i in range(n - 2) if seq[i] == lag2_anchor]
+    if lag2_nexts:
+      top_l2, cnt_l2 = Counter(lag2_nexts).most_common(1)[0]
+      if cnt_l2 >= 2:
+        votes.append((f"Bạc nhớ trễ-2 ({lag2_anchor})", top_l2, 1.1))
+
+  # 5. Khớp mẫu N-gram
+  for pat_len in (3, 2):
+    if n > pat_len:
+      pat = tuple(seq[-pat_len:])
+      ngram_nexts = [
+          seq[i + pat_len]
+          for i in range(n - pat_len)
+          if tuple(seq[i : i + pat_len]) == pat
+      ]
+      if ngram_nexts:
+        top_ng = Counter(ngram_nexts).most_common(1)[0][0]
+        votes.append((f"Khớp mẫu {pat_len}", top_ng, 1.35 * (pat_len / 2)))
+        break
+
+  # 6. Biến động nóng/lạnh ngắn hạn
+  recent = seq[-8:]
+  freq_recent = Counter(recent)
+  freq_all = Counter(seq)
+  hot_item, hot_cnt = freq_recent.most_common(1)[0]
+  if hot_cnt >= 2:
+    votes.append((f"Nóng ({hot_cnt}/8)", hot_item, 1.05))
+
+  cold_candidates = [
+      k
+      for k, all_c in freq_all.items()
+      if all_c >= 1 and freq_recent.get(k, 0) == 0
+  ]
+  if cold_candidates:
+    votes.append(("Hồi lạnh", cold_candidates[0], 0.9))
+
+  return votes
 
 
-# --- HÀM THUẬT TOÁN DỰ ĐOÁN 3 VỊ KHÁC NHAU ---
-def get_prediction_vi_unique(hist_slice):
-  if len(hist_slice) < 6:
-    return 3, 2, 1
+def analyze_vi_top3(hist_slice):
+  valid_pool = ["0", "1", "2", "3", "4"]
+  pos_seq = [str(v) for v in hist_slice]
+  raw_votes = _scan_vi_bridges(pos_seq)
 
-  transitions = {}
-  for i in range(len(hist_slice) - 2):
-    curr_pair = (hist_slice[i], hist_slice[i + 1])
-    nxt = hist_slice[i + 2]
-    if curr_pair not in transitions:
-      transitions[curr_pair] = []
-    transitions[curr_pair].append(nxt)
+  filtered_votes = [
+      (name, pred, score)
+      for (name, pred, score) in raw_votes
+      if pred in valid_pool
+  ]
 
-  last_pair = (hist_slice[-2], hist_slice[-1])
-  possible_nexts = (
-      transitions[last_pair] if last_pair in transitions else hist_slice
+  match_count = Counter()
+  score_sum = Counter()
+  bridge_reasons = {k: [] for k in valid_pool}
+
+  for name, pred, score in filtered_votes:
+    match_count[pred] += 1
+    score_sum[pred] += score
+    bridge_reasons[pred].append(name)
+
+  base_freq = Counter(pos_seq[-6:])
+  ranked = sorted(
+      valid_pool,
+      key=lambda k: (match_count[k], score_sum[k], base_freq.get(k, 0)),
+      reverse=True,
   )
-  counts = Counter(possible_nexts)
-  top_items = counts.most_common(5)
 
-  unique_doors = []
-  for item, _ in top_items:
-    if item not in unique_doors:
-      unique_doors.append(item)
-
-  for v in range(5):
-    if len(unique_doors) < 3 and v not in unique_doors:
-      unique_doors.append(v)
-
-  return unique_doors[0], unique_doors[1], unique_doors[2]
+  return ranked[:3], match_count, bridge_reasons
 
 
-# --- HÀM PHÂN BỔ TIỀN 3 CỬA ĐẢM BẢO LUÔN CÓ LÃI ---
-def calculate_bets_vi(target_total_bet, d1, d2, d3):
-  r1 = total_odds_return_vi[d1]
-  r2 = total_odds_return_vi[d2]
-  r3 = total_odds_return_vi[d3]
+def calculate_bets_vi_exact(target_total_bet, d1, d2, d3, min_profit=10000):
+  """
+    Phân bổ tiền vào 3 cửa (0-4) theo tỷ lệ nghịch đảo hệ số ăn thuần
+    và tự động nâng mức từng cửa lên bội số 10k sao cho trúng bất kỳ cửa nào
+    cũng có lãi ròng >= min_profit.
+    """
+  doors = [d1, d2, d3]
+  odds = [NET_ODDS_VI.get(d, 2.6) for d in doors]
+  inv = [1.0 / r for r in odds]
+  sum_inv = sum(inv)
 
-  inv1, inv2, inv3 = 1.0 / r1, 1.0 / r2, 1.0 / r3
-  sum_inv = inv1 + inv2 + inv3
+  bets = [
+      max(10000, int(round((target_total_bet * (w / sum_inv)) / 10000.0) * 10000))
+      for w in inv
+  ]
 
-  m1 = max(10000, round((target_total_bet * (inv1 / sum_inv)) / 10000) * 10000)
-  m2 = max(10000, round((target_total_bet * (inv2 / sum_inv)) / 10000) * 10000)
-  m3 = max(10000, round((target_total_bet * (inv3 / sum_inv)) / 10000) * 10000)
+  for _ in range(10):
+    total_b = sum(bets)
+    changed = False
+    for idx, r in enumerate(odds):
+      needed = math.ceil(((total_b + min_profit) / r) / 10000.0) * 10000
+      needed = max(10000, int(needed))
+      if bets[idx] < needed:
+        bets[idx] = needed
+        changed = True
+    if not changed:
+      break
 
-  actual_total = m1 + m2 + m3
-  if actual_total != target_total_bet:
-    diff = target_total_bet - actual_total
-    m1 += diff
-    if m1 < 10000:
-      m1 = 10000
-      m2 += diff
-  return m1, m2, m3, m1 + m2 + m3
+  return bets[0], bets[1], bets[2], sum(bets)
 
 
 def format_k(amount):
   if amount >= 1000:
     return f"{int(amount // 1000)}k"
-  return str(amount)
+  return str(int(amount))
 
 
-# --- PHẦN 3: PHÂN TÍCH & DỰ ĐOÁN 3 VỊ (HIỂN THỊ TO RÕ) ---
+# --- PHẦN 4: CHỈ DỰ ĐOÁN & TÍNH TIỀN TỪ VÁN THỨ 7 TRỞ ĐI (SAU KHI NHẬP ĐỦ 6 VÁN) ---
 st.markdown("---")
-st.subheader("🤖 Gợi Ý 3 Vị Cần Đánh (To & Rõ Ràng)")
+st.subheader("🤖 Dự Đoán & Tính Tiền (Bắt Đầu Từ Ván 7)")
 
 if len(history) >= 6:
-  d1, d2, d3 = get_prediction_vi_unique(history)
+  top3_now, match_cnt_now, reasons_now = analyze_vi_top3(history)
+  d1, d2, d3 = top3_now
 
   simulation_data = []
   running_capital = total_capital
+  base_profit_goal = max(10000, int(round((base_bet * 0.25) / 10000.0) * 10000))
 
+  # Chỉ tính thắng thua và lãi lỗ từ ván thứ 7 trở đi (index >= 6)
   for i in range(6, len(history)):
-    sd1, sd2, sd3 = get_prediction_vi_unique(history[:i])
-    if "Đều tay" in betting_strategy:
-      current_target = base_bet
-    else:
-      unrecovered_loss = 0
+    sub_hist = history[:i]
+    sd1, sd2, sd3 = analyze_vi_top3(sub_hist)[0]
+
+    unrecovered_loss = 0.0
+    if "Đều tay" not in betting_strategy:
       for item in reversed(simulation_data):
         if "Thua" in item["TT"]:
-          val_str = (
-              item["Tổng Cược"]
-              .replace("k", "000")
-              .replace(",", "")
-              .replace(" VNĐ", "")
-              .strip()
-          )
+          val_str = item["Tổng Cược"].replace("k", "000").replace(",", "").strip()
           unrecovered_loss += float(val_str)
         else:
           break
-      current_target = (
-          (unrecovered_loss + base_bet) / 0.4
-          if unrecovered_loss > 0
-          else base_bet
-      )
-      current_target = max(base_bet, round(current_target / 10000) * 10000)
 
-    m1, m2, m3, actual_bet = calculate_bets_vi(current_target, sd1, sd2, sd3)
-    actual_next = history[i]
-
-    net_profit = 0
-    if actual_next == sd1:
-      net_profit = (m1 * net_odds_vi[sd1]) - actual_bet
-    elif actual_next == sd2:
-      net_profit = (m2 * net_odds_vi[sd2]) - actual_bet
-    elif actual_next == sd3:
-      net_profit = (m3 * net_odds_vi[sd3]) - actual_bet
+    if "Đều tay" in betting_strategy or unrecovered_loss <= 0:
+      current_target = base_bet
+      round_min_profit = base_profit_goal
     else:
-      net_profit = -actual_bet
+      round_min_profit = unrecovered_loss + base_profit_goal
+      current_target = max(
+          base_bet, int(round((unrecovered_loss + base_bet) / 10000.0) * 10000)
+      )
+
+    m1, m2, m3, actual_bet = calculate_bets_vi_exact(
+        current_target, sd1, sd2, sd3, min_profit=round_min_profit
+    )
+    actual_pos = str(history[i])
+
+    net_profit = -actual_bet
+    if actual_pos == sd1:
+      net_profit = (m1 * NET_ODDS_VI[sd1]) - actual_bet
+    elif actual_pos == sd2:
+      net_profit = (m2 * NET_ODDS_VI[sd2]) - actual_bet
+    elif actual_pos == sd3:
+      net_profit = (m3 * NET_ODDS_VI[sd3]) - actual_bet
 
     running_capital += net_profit
     simulation_data.append({
         "Ván": i + 1,
-        "Cửa 1": f"{label_map[sd1]} ({format_k(m1)})",
-        "Cửa 2": f"{label_map[sd2]} ({format_k(m2)})",
-        "Cửa 3": f"{label_map[sd3]} ({format_k(m3)})",
+        "Cửa 1": f"{sd1} ({format_k(m1)})",
+        "Cửa 2": f"{sd2} ({format_k(m2)})",
+        "Cửa 3": f"{sd3} ({format_k(m3)})",
         "Tổng Cược": format_k(actual_bet),
-        "KQ": label_map[actual_next],
+        "KQ": actual_pos,
         "TT": "🟢 Thắng" if net_profit > 0 else "🔴 Thua",
         "Lãi/Lỗ": f"{net_profit:+,.0f}",
         "Ví": f"{running_capital:,.0f}",
     })
 
-  # Ván tiếp theo
-  if "Đều tay" in betting_strategy:
-    next_target = base_bet
-  else:
-    unrecovered_loss = 0
+  # Tính mức cược cho ván kế tiếp
+  unrecovered_loss_next = 0.0
+  if "Đều tay" not in betting_strategy:
     for item in reversed(simulation_data):
       if "Thua" in item["TT"]:
-        val_str = (
-            item["Tổng Cược"]
-            .replace("k", "000")
-            .replace(",", "")
-            .replace(" VNĐ", "")
-            .strip()
-        )
-        unrecovered_loss += float(val_str)
+        val_str = item["Tổng Cược"].replace("k", "000").replace(",", "").strip()
+        unrecovered_loss_next += float(val_str)
       else:
         break
-    next_target = (
-        (unrecovered_loss + base_bet) / 0.4
-        if unrecovered_loss > 0
-        else base_bet
-    )
-    next_target = max(base_bet, round(next_target / 10000) * 10000)
 
-  money_1, money_2, money_3, total_current_bet = calculate_bets_vi(
-      next_target, d1, d2, d3
+  if "Đều tay" in betting_strategy or unrecovered_loss_next <= 0:
+    next_target = base_bet
+    next_min_profit = base_profit_goal
+  else:
+    next_min_profit = unrecovered_loss_next + base_profit_goal
+    next_target = max(
+        base_bet,
+        int(round((unrecovered_loss_next + base_bet) / 10000.0) * 10000),
+    )
+
+  money_1, money_2, money_3, total_current_bet = calculate_bets_vi_exact(
+      next_target, d1, d2, d3, min_profit=next_min_profit
   )
 
-  # HIỂN THỊ CÁC Ô METRIC TO RÕ TÊN VỊ VÀ SỐ TIỀN CƯỢC
   col_m1, col_m2, col_m3 = st.columns(3)
   with col_m1:
     st.metric(
-        label="🎯 Cửa 1",
-        value=f"{label_map[d1]}",
+        label=f"🥇 Cửa 1 (Trùng {match_cnt_now[d1]} cầu)",
+        value=f"{d1}",
         delta=f"Cược: {format_k(money_1)}",
     )
   with col_m2:
     st.metric(
-        label="🔹 Cửa 2",
-        value=f"{label_map[d2]}",
+        label=f"🥈 Cửa 2 (Trùng {match_cnt_now[d2]} cầu)",
+        value=f"{d2}",
         delta=f"Cược: {format_k(money_2)}",
     )
   with col_m3:
     st.metric(
-        label="🔸 Cửa 3",
-        value=f"{label_map[d3]}",
+        label=f"🥉 Cửa 3 (Trùng {match_cnt_now[d3]} cầu)",
+        value=f"{d3}",
         delta=f"Cược: {format_k(money_3)}",
     )
 
+  detail_lines = []
+  for rank_idx, code in enumerate([d1, d2, d3], start=1):
+    c_list = reasons_now.get(code, [])
+    c_text = ", ".join(c_list) if c_list else "Tần suất nền"
+    detail_lines.append(f"**Cửa {rank_idx} ({code}):** {c_text}")
+
   st.info(
-      f"💰 **Tổng Cược Ván Kế Tiếp:** `{format_k(total_current_bet)}` (3 Vị"
-      " khác nhau - Ăn bất kỳ vị nào cũng có lãi)"
+      f"💰 **Tổng Cược Ván Kế Tiếp:** `{format_k(total_current_bet)}` | "
+      + " • ".join(detail_lines)
   )
 
   st.markdown("---")
@@ -301,17 +426,18 @@ if len(history) >= 6:
       st.info("⚖️ Trạng thái: An toàn")
 
   if simulation_data:
-    st.markdown("### 📊 Lịch Sử Cược 3 Vị")
+    st.markdown("### 📊 Lịch Sử Cược & Lãi/Lỗ (Từ Ván 7)")
     df_sim = pd.DataFrame(simulation_data)
     df_sim = df_sim.iloc[::-1].reset_index(drop=True)
     st.dataframe(df_sim, use_container_width=True, hide_index=True)
 else:
   st.warning(
-      f"⚠️ Đã nhập {len(history)}/6 ván. Hãy nhập đủ tối thiểu 6 ván đầu!"
+      f"⚠️ Đã nhập {len(history)}/6 ván. Hãy nhập đủ 6 ván đầu — từ ván thứ"
+      " 7 hệ thống mới bắt đầu dự đoán và tính tiền thắng thua / lãi lỗ!"
   )
 
 
-# --- PHẦN 4: BẢNG CẦU TRỰC QUAN (TỐI ƯU KÝ HIỆU RÚT GỌN) ---
+# --- PHẦN 5: BẢNG CẦU RÚT GỌN ---
 def create_compact_casino_grid(data_list, max_rows=5, max_cols=10):
   if not data_list:
     return pd.DataFrame()
@@ -348,24 +474,19 @@ st.markdown("### 📈 Lịch Sử Cầu Bàn Chơi")
 col_b1, col_b2, col_b3 = st.columns(3)
 
 with col_b1:
-  st.markdown("**Cầu Chẵn / Lẻ**")
-  # Rút gọn: Chẵn -> C, Lẻ -> L
-  cl_data = ["C" if v in [0, 2, 4] else "L" for v in history]
+  st.markdown("**Cầu C / L**")
+  cl_data = [get_cl_short(v) for v in history]
   df_cl = create_compact_casino_grid(cl_data)
   st.dataframe(df_cl, use_container_width=True, hide_index=True)
 
 with col_b2:
-  st.markdown("**Cầu Tài / Xỉu / 2**")
-  # Rút gọn: Xỉu -> X, Tài -> T, Số 2 -> 2
-  tx2_data = [
-      "X" if v in [0, 1] else ("T" if v in [3, 4] else "2") for v in history
-  ]
+  st.markdown("**Cầu T / X / 2**")
+  tx2_data = [get_tx2_short(v) for v in history]
   df_tx2 = create_compact_casino_grid(tx2_data)
   st.dataframe(df_tx2, use_container_width=True, hide_index=True)
 
 with col_b3:
-  st.markdown("**Lịch Sử Vị**")
-  # Rút gọn vị thành các con số: 0, 1, 2, 3, 4
+  st.markdown("**Lịch Sử**")
   chitiet_data = [str(v) for v in history]
   df_ct = create_compact_casino_grid(chitiet_data, max_cols=8)
   st.dataframe(df_ct, use_container_width=True, hide_index=True)
